@@ -1,3 +1,6 @@
+import { Capacitor } from '@capacitor/core';
+import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
+import { Share } from '@capacitor/share';
 import { performGistTwoWaySync } from '../shared/gistSync';
 import { createSeedGlossaryData } from '../shared/seedData';
 import {
@@ -58,7 +61,7 @@ function pickBrowserJsonFile(): Promise<string | null> {
   return new Promise((resolve) => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = '.json,application/json';
+    input.accept = '.json,application/json,*/*';
     input.onchange = async () => {
       const file = input.files?.[0];
       if (!file) {
@@ -73,9 +76,37 @@ function pickBrowserJsonFile(): Promise<string | null> {
   });
 }
 
-function createBrowserPwaApi(): LexiNoteApi {
+async function exportNativeOrBrowserFile(
+  filename: string,
+  content: string,
+  mime: string,
+  shareTitle: string
+): Promise<string> {
+  if (Capacitor.isNativePlatform()) {
+    await Filesystem.writeFile({
+      path: filename,
+      data: content,
+      directory: Directory.Cache,
+      encoding: Encoding.UTF8,
+    });
+    const { uri } = await Filesystem.getUri({
+      path: filename,
+      directory: Directory.Cache,
+    });
+    await Share.share({
+      title: shareTitle,
+      url: uri,
+      dialogTitle: shareTitle,
+    });
+    return filename;
+  }
+  triggerBrowserDownload(filename, content, mime);
+  return filename;
+}
+
+function createMobileNativeApi(): LexiNoteApi {
   const getStatus = (): DataStatusInfo => ({
-    dataDir: '浏览器 / 手机本地离线存储（支持 Gist 云同步与导出备份）',
+    dataDir: '手机本机离线存储（支持私密 Gist 同步与导出备份）',
     glossaryFile: 'localStorage',
     backupCount: 0,
     lastSavedAt: new Date().toISOString(),
@@ -153,10 +184,19 @@ function createBrowserPwaApi(): LexiNoteApi {
       return { ok: false, error: '此功能仅桌面端可用。' };
     },
     async exportJson(data: GlossaryData): Promise<ActionResult<string>> {
-      const dateStr = new Date().toISOString().slice(0, 10);
-      const filename = `lexinote-glossary-${dateStr}.json`;
-      triggerBrowserDownload(filename, JSON.stringify(data, null, 2), 'application/json;charset=utf-8');
-      return { ok: true, data: filename };
+      try {
+        const dateStr = new Date().toISOString().slice(0, 10);
+        const filename = `lexinote-glossary-${dateStr}.json`;
+        const saved = await exportNativeOrBrowserFile(
+          filename,
+          JSON.stringify(data, null, 2),
+          'application/json;charset=utf-8',
+          '导出 LexiNote JSON 备份'
+        );
+        return { ok: true, data: saved };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
     },
     async importJson(mode: ImportMode) {
       try {
@@ -184,11 +224,20 @@ function createBrowserPwaApi(): LexiNoteApi {
       }
     },
     async exportMarkdown(data: GlossaryData): Promise<ActionResult<string>> {
-      const dateStr = new Date().toISOString().slice(0, 10);
-      const filename = `LexiNote-${dateStr}.md`;
-      const md = exportGlossaryToMarkdown(data);
-      triggerBrowserDownload(filename, md, 'text/markdown;charset=utf-8');
-      return { ok: true, data: filename };
+      try {
+        const dateStr = new Date().toISOString().slice(0, 10);
+        const filename = `LexiNote-${dateStr}.md`;
+        const md = exportGlossaryToMarkdown(data);
+        const saved = await exportNativeOrBrowserFile(
+          filename,
+          md,
+          'text/markdown;charset=utf-8',
+          '导出 LexiNote Markdown 词典'
+        );
+        return { ok: true, data: saved };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
     },
     async loadPreferences(): Promise<ActionResult<UIPreferences>> {
       try {
@@ -379,4 +428,4 @@ function createBrowserPwaApi(): LexiNoteApi {
   };
 }
 
-export const lexinoteApi: LexiNoteApi = window.lexinote ?? createBrowserPwaApi();
+export const lexinoteApi: LexiNoteApi = window.lexinote ?? createMobileNativeApi();

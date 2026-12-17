@@ -1,4 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { App as CapApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
+import { StatusBar, Style } from '@capacitor/status-bar';
 import {
   deleteDomainSafely,
   deleteTermWithTombstone,
@@ -12,6 +15,7 @@ import {
 } from '../shared/termLogic';
 import {
   deriveThemeVariables,
+  getRelativeLuminance,
   normalizePreferences,
   resolveActiveThemeColors,
 } from '../shared/themePalette';
@@ -157,7 +161,47 @@ export const App: React.FC = () => {
     if (metaTheme) {
       metaTheme.setAttribute('content', activeColors.sidebar);
     }
+    if (Capacitor.isNativePlatform()) {
+      const darkStatus = getRelativeLuminance(activeColors.sidebar) < 0.38;
+      void StatusBar.setOverlaysWebView({ overlay: false }).catch(() => undefined);
+      void StatusBar.setBackgroundColor({ color: activeColors.sidebar }).catch(() => undefined);
+      void StatusBar.setStyle({ style: darkStatus ? Style.Dark : Style.Light }).catch(
+        () => undefined
+      );
+    }
   }, [prefs, systemPrefersDark]);
+
+  // Native Android hardware Back button handling
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let handle: { remove: () => Promise<void> } | null = null;
+    void CapApp.addListener('backButton', () => {
+      if (isCreating || isEditing) {
+        setIsCreating(false);
+        setIsEditing(false);
+        if (mobileTab === 'new') {
+          setMobileTab('terms');
+          setMobileDetailOpen(false);
+        }
+        return;
+      }
+      if (mobileDetailOpen) {
+        setMobileDetailOpen(false);
+        return;
+      }
+      if (mobileTab !== 'terms') {
+        setMobileTab('terms');
+        return;
+      }
+      void CapApp.minimizeApp();
+    }).then((h) => {
+      handle = h;
+    });
+
+    return () => {
+      void handle?.remove();
+    };
+  }, [isCreating, isEditing, mobileDetailOpen, mobileTab]);
 
   const schedulePrefsSave = useCallback((nextPrefs: UIPreferences) => {
     if (prefsSaveTimer.current) window.clearTimeout(prefsSaveTimer.current);

@@ -1,5 +1,6 @@
 const path = require('node:path');
 const { rcedit } = require('rcedit');
+const pkg = require('../package.json');
 
 exports.default = async function afterPack(context) {
   if (context.electronPlatformName !== 'win32') return;
@@ -13,8 +14,8 @@ exports.default = async function afterPack(context) {
       OriginalFilename: 'LexiNote.exe',
       InternalName: 'LexiNote',
     },
-    'file-version': '2.0.0',
-    'product-version': '2.0.0',
+    'file-version': pkg.version,
+    'product-version': pkg.version,
   });
   console.log('[afterPack] Embedded LexiNote icon and version metadata into', exePath);
 };

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">LexiNote</string>
+    <string name="title_activity_main">LexiNote</string>
+    <string name="package_name">com.rui876500.lexinote</string>
+    <string name="custom_url_scheme">com.rui876500.lexinote</string>
+</resources>
