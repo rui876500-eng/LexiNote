@@ -6,6 +6,7 @@ import {
   exportGlossaryToMarkdown,
   extractTagCounts,
   filterAndSortTerms,
+  getIncomingRelations,
   mergeGlossaryData,
   parseAIResponse,
   reorderTermsWithinGroup,
@@ -27,7 +28,7 @@ function makeTerm(overrides: Partial<TermEntry> & { id: string }): TermEntry {
   return {
     term: overrides.id,
     zhTranslation: overrides.id,
-    plainExplanation: '测试大白话',
+    plainExplanation: '测试解释内容',
     domainId: 'domain-cs',
     tags: [],
     note: '',
@@ -209,15 +210,31 @@ describe('termLogic', () => {
     expect(stats.updatedFromRemote).toBe(1);
   });
 
-  it('exports readable Markdown excluding archived entries and extracts active tag counts', () => {
+  it('exports readable Markdown excluding archived entries, includes relations, and extracts active tag counts', () => {
     const seed = createSeedGlossaryData();
     const md = exportGlossaryToMarkdown(seed);
-    expect(md).toContain('# LexiNote · 专业名词大白话词典');
+    expect(md).toContain('# LexiNote · 个人专业词典');
     expect(md).toContain('## 计算机');
     expect(md).toContain('### 幂等性（Idempotency）');
+    expect(md).toContain('关系图谱');
 
     const tags = extractTagCounts(seed.terms);
     expect(tags[0]).toEqual({ tag: '高频', count: 2 });
+  });
+
+  it('validates term relations, searches relation nodes, and computes incoming backlinks', () => {
+    const seed = createSeedGlossaryData();
+    const validated = validateGlossaryData(seed);
+    const idemp = validated.terms.find((t) => t.id === 'seed-idempotency');
+    expect(idemp?.relations?.length).toBeGreaterThanOrEqual(2);
+
+    // Search matches relation target label
+    const hits = filterAndSortTerms(validated.terms, { type: 'all' }, '电梯按钮', 'manual');
+    expect(hits.some((t) => t.id === 'seed-idempotency')).toBe(true);
+
+    // Incoming backlink from Sunk Cost -> Occam's Razor
+    const incoming = getIncomingRelations(validated.terms, 'seed-occams-razor');
+    expect(incoming.some((r) => r.sourceTermId === 'seed-sunk-cost')).toBe(true);
   });
 
   it('parses AI JSON responses even when wrapped in markdown fences', () => {
@@ -231,11 +248,37 @@ describe('termLogic', () => {
     });
   });
 
-  it('migrates legacy themes, derives custom CSS variables, and resolves system mode cleanly', () => {
-    expect(migrateLegacyThemeId('paper')).toBe('celadon');
-    expect(migrateLegacyThemeId('sage')).toBe('forest');
-    expect(migrateLegacyThemeId('ink')).toBe('pine-night');
+  it('migrates legacy colored themes to follow-system monochrome, derives WCAG accent foreground, and preserves custom themes', () => {
+    expect(migrateLegacyThemeId('paper')).toBe('light');
+    expect(migrateLegacyThemeId('celadon')).toBe('light');
+    expect(migrateLegacyThemeId('sage')).toBe('light');
+    expect(migrateLegacyThemeId('ink')).toBe('dark');
+    expect(migrateLegacyThemeId('pine-night')).toBe('dark');
+    expect(migrateLegacyThemeId('slate-night')).toBe('dark');
 
+    // Legacy v2.1 colored preset upgrades smoothly to follow-system monochrome
+    const migrated = normalizePreferences({
+      themeMode: 'preset',
+      theme: 'celadon' as unknown as 'light',
+      systemLightTheme: 'celadon',
+      systemDarkTheme: 'pine-night',
+    });
+    expect(migrated.themeMode).toBe('system');
+    expect(migrated.systemLightTheme).toBe('light');
+    expect(migrated.systemDarkTheme).toBe('dark');
+
+    // Explicit v2.2 fixed light/dark choice is preserved
+    const fixedDark = normalizePreferences({
+      themeMode: 'preset',
+      theme: 'dark',
+    });
+    expect(fixedDark.themeMode).toBe('preset');
+    expect(fixedDark.theme).toBe('dark');
+    const darkColors = resolveActiveThemeColors(fixedDark, false);
+    const darkVars = deriveThemeVariables(darkColors);
+    expect(darkVars['--accent-foreground']).toBe('#111317');
+
+    // User custom themes are preserved across upgrades
     const prefs = normalizePreferences({
       themeMode: 'custom',
       activeCustomThemeId: 'my-1',

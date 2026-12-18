@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { App as CapApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
-import { StatusBar, Style } from '@capacitor/status-bar';
 import {
   deleteDomainSafely,
   deleteTermWithTombstone,
@@ -9,6 +8,8 @@ import {
   filterAndSortTerms,
   normalizeGroupOrders,
   reorderTermsWithinGroup,
+  sanitizeFilterForData,
+  syncMergeGlossaryData,
   toggleTermArchived,
   toggleTermCollapsed,
   toggleTermPin,
@@ -30,16 +31,19 @@ import {
   SortMode,
   SyncSettingsPublic,
   TermEntry,
+  TermRelation,
   UIPreferences,
   UNCATEGORIZED_DOMAIN_ID,
 } from '../shared/types';
 import { lexinoteApi } from './api';
-import { MobileNavBar, MobileTab } from './components/MobileNavBar';
 import { ResizableDivider } from './components/ResizableDivider';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, SyncActionOutcome } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
+import { PopoverAnchorRect, TermActionDrawer } from './components/TermActionDrawer';
 import { TermDetail, TermDraft } from './components/TermDetail';
 import { TermList } from './components/TermList';
+import { resolveMobileBackAction } from './utils/backNavigation';
+import { applyNativeSystemChrome } from './utils/systemChrome';
 
 function createId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -87,24 +91,50 @@ export const App: React.FC = () => {
   const [isCreating, setIsCreating] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
 
-  // Mobile navigation state
-  const [mobileTab, setMobileTab] = useState<MobileTab>('terms');
+  // Mobile-specific UI state (no bottom bar; stacked overlays keep TermList scroll alive!)
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [actionDrawerTermId, setActionDrawerTermId] = useState<string | null>(null);
+  const [actionAnchorRect, setActionAnchorRect] = useState<PopoverAnchorRect | null>(null);
+  const [reorderMode, setReorderMode] = useState(false);
 
-  // Desktop settings modal state
+  const openTermActionMenu = useCallback((term: TermEntry, anchor: PopoverAnchorRect) => {
+    setActionDrawerTermId(term.id);
+    setActionAnchorRect(anchor);
+  }, []);
+
+  const closeTermActionMenu = useCallback(() => {
+    setActionDrawerTermId(null);
+    setActionAnchorRect(null);
+  }, []);
+
+  // Unsaved draft protection state
+  const [editorDirty, setEditorDirty] = useState(false);
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
+  const [returnToListOnCancelEdit, setReturnToListOnCancelEdit] = useState(false);
+  const pendingNavActionRef = useRef<(() => void) | null>(null);
+
+  // Settings modal / full-screen state
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'appearance' | 'sync' | 'ai'>('appearance');
   const [toast, setToast] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const mobileBaseLayerRef = useRef<HTMLDivElement | null>(null);
   const prefsSaveTimer = useRef<number | null>(null);
   const toastTimer = useRef<number | null>(null);
   const lastViewedIdRef = useRef<string | null>(null);
 
+  // Concurrency-safe sync refs
+  const glossaryRef = useRef<GlossaryData>(glossary);
+  glossaryRef.current = glossary;
+  const glossaryMutationVersionRef = useRef(0);
+  const syncInFlightRef = useRef(false);
+
   const notify = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 3000);
+    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
   // Load initial data, preferences, AI & Sync settings
@@ -136,7 +166,9 @@ export const App: React.FC = () => {
         );
         if (initialList.length > 0) {
           setSelectedId(initialList[0].id);
-          lastViewedIdRef.current = initialList[0].id;
+          if (typeof window === 'undefined' || !window.matchMedia('(max-width: 767px)').matches) {
+            lastViewedIdRef.current = initialList[0].id;
+          }
         }
       } else if (!gRes.ok) {
         notify(gRes.error ?? '读取本地词库失败');
@@ -148,7 +180,7 @@ export const App: React.FC = () => {
     };
   }, [notify]);
 
-  // Dynamically apply resolved theme CSS variables & font scale (supports preset, system, and custom)
+  // Dynamically apply resolved theme CSS variables, color-scheme, font scale & native Android chrome
   useEffect(() => {
     const activeColors = resolveActiveThemeColors(prefs, systemPrefersDark);
     const vars = deriveThemeVariables(activeColors);
@@ -156,52 +188,23 @@ export const App: React.FC = () => {
     for (const [key, val] of Object.entries(vars)) {
       root.style.setProperty(key, val);
     }
+    const isDarkCanvas = getRelativeLuminance(activeColors.canvas) < 0.32;
+    root.style.colorScheme = isDarkCanvas ? 'dark' : 'light';
     root.setAttribute('data-font', prefs.fontScale);
-    const metaTheme = document.querySelector('meta[name="theme-color"]');
-    if (metaTheme) {
-      metaTheme.setAttribute('content', activeColors.sidebar);
-    }
-    if (Capacitor.isNativePlatform()) {
-      const darkStatus = getRelativeLuminance(activeColors.sidebar) < 0.38;
-      void StatusBar.setOverlaysWebView({ overlay: false }).catch(() => undefined);
-      void StatusBar.setBackgroundColor({ color: activeColors.sidebar }).catch(() => undefined);
-      void StatusBar.setStyle({ style: darkStatus ? Style.Dark : Style.Light }).catch(
-        () => undefined
-      );
-    }
-  }, [prefs, systemPrefersDark]);
 
-  // Native Android hardware Back button handling
-  useEffect(() => {
-    if (!Capacitor.isNativePlatform()) return;
-    let handle: { remove: () => Promise<void> } | null = null;
-    void CapApp.addListener('backButton', () => {
-      if (isCreating || isEditing) {
-        setIsCreating(false);
-        setIsEditing(false);
-        if (mobileTab === 'new') {
-          setMobileTab('terms');
-          setMobileDetailOpen(false);
-        }
-        return;
-      }
-      if (mobileDetailOpen) {
-        setMobileDetailOpen(false);
-        return;
-      }
-      if (mobileTab !== 'terms') {
-        setMobileTab('terms');
-        return;
-      }
-      void CapApp.minimizeApp();
-    }).then((h) => {
-      handle = h;
+    document.querySelectorAll('meta[name="theme-color"]').forEach((metaTheme) => {
+      metaTheme.setAttribute('content', activeColors.canvas);
     });
 
-    return () => {
-      void handle?.remove();
-    };
-  }, [isCreating, isEditing, mobileDetailOpen, mobileTab]);
+    if (Capacitor.isNativePlatform()) {
+      void applyNativeSystemChrome({
+        topColor: activeColors.canvas,
+        bottomColor: activeColors.canvas,
+        darkTop: isDarkCanvas,
+        darkBottom: isDarkCanvas,
+      });
+    }
+  }, [prefs, systemPrefersDark]);
 
   const schedulePrefsSave = useCallback((nextPrefs: UIPreferences) => {
     if (prefsSaveTimer.current) window.clearTimeout(prefsSaveTimer.current);
@@ -223,8 +226,10 @@ export const App: React.FC = () => {
 
   const persistGlossary = useCallback(
     (updater: (prev: GlossaryData) => GlossaryData) => {
+      glossaryMutationVersionRef.current += 1;
       setGlossary((prev) => {
         const next = updater(prev);
+        glossaryRef.current = next;
         void lexinoteApi.saveGlossary(next).then((res) => {
           if (res.ok && res.data) {
             setDataStatus(res.data);
@@ -238,31 +243,122 @@ export const App: React.FC = () => {
     [notify]
   );
 
-  // Desktop global shortcuts
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      const key = e.key.toLowerCase();
-      if (key === 'k') {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
-      } else if (key === 'b' && !isMobile) {
-        e.preventDefault();
-        updatePreferences({ sidebarCollapsed: !prefs.sidebarCollapsed });
-      } else if (key === 'n') {
-        e.preventDefault();
-        setIsCreating(true);
-        setIsEditing(false);
-        if (isMobile) {
-          setMobileTab('new');
-          setMobileDetailOpen(true);
-        }
+  const exitEditImmediately = useCallback(() => {
+    const pendingAction = pendingNavActionRef.current;
+    pendingNavActionRef.current = null;
+    setDiscardConfirmOpen(false);
+    setEditorDirty(false);
+    const shouldReturnToList = isMobile && returnToListOnCancelEdit;
+    setIsCreating(false);
+    setIsEditing(false);
+    setReturnToListOnCancelEdit(false);
+
+    if (pendingAction) {
+      pendingAction();
+      return;
+    }
+    if (shouldReturnToList) {
+      setMobileDetailOpen(false);
+    }
+  }, [isMobile, returnToListOnCancelEdit]);
+
+  const closeDiscardConfirm = useCallback(() => {
+    pendingNavActionRef.current = null;
+    setDiscardConfirmOpen(false);
+  }, []);
+
+  const guardUnsavedEdit = useCallback(
+    (action: () => void) => {
+      if ((isCreating || isEditing) && editorDirty) {
+        pendingNavActionRef.current = action;
+        setDiscardConfirmOpen(true);
+        return;
       }
+      pendingNavActionRef.current = null;
+      action();
+    },
+    [isCreating, isEditing, editorDirty]
+  );
+
+  const requestCancelEdit = useCallback(() => {
+    pendingNavActionRef.current = null;
+    if (editorDirty) {
+      setDiscardConfirmOpen(true);
+      return;
+    }
+    exitEditImmediately();
+  }, [editorDirty, exitEditImmediately]);
+
+  // Native Android hardware Back button handling:
+  // Registered ONCE on mount and delegated via ref so listener teardown/re-registration races never happen.
+  const backHandlerRef = useRef<() => void>(() => undefined);
+  backHandlerRef.current = () => {
+    const action = resolveMobileBackAction({
+      discardConfirmOpen,
+      actionDrawerOpen: actionDrawerTermId !== null,
+      navDrawerOpen: mobileDrawerOpen,
+      settingsOpen,
+      editingOrCreating: isCreating || isEditing,
+      detailOpen: mobileDetailOpen,
+      reorderMode,
+      hasSearchQuery: searchQuery.trim().length > 0,
+      filterType: filter.type,
+    });
+
+    switch (action) {
+      case 'close-discard-confirm':
+        closeDiscardConfirm();
+        break;
+      case 'close-action-drawer':
+        setActionDrawerTermId(null);
+        break;
+      case 'close-nav-drawer':
+        setMobileDrawerOpen(false);
+        break;
+      case 'close-settings':
+        setSettingsOpen(false);
+        break;
+      case 'request-exit-edit':
+        requestCancelEdit();
+        break;
+      case 'close-detail':
+        setMobileDetailOpen(false);
+        break;
+      case 'exit-reorder':
+        setReorderMode(false);
+        break;
+      case 'clear-search':
+        setSearchQuery('');
+        break;
+      case 'reset-filter':
+        setFilter({ type: 'all' });
+        break;
+      case 'minimize-app':
+        void CapApp.minimizeApp();
+        break;
+    }
+  };
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let disposed = false;
+    let handle: { remove: () => Promise<void> } | null = null;
+
+    void CapApp.addListener('backButton', () => {
+      backHandlerRef.current();
+    }).then((h) => {
+      if (disposed) {
+        void h.remove();
+      } else {
+        handle = h;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      void handle?.remove();
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isMobile, prefs.sidebarCollapsed, updatePreferences]);
+  }, []);
 
   const domainsById = useMemo(() => {
     const map: Record<string, DomainItem> = {};
@@ -303,6 +399,11 @@ export const App: React.FC = () => {
     [glossary.terms, selectedId]
   );
 
+  const actionDrawerTerm = useMemo(
+    () => (actionDrawerTermId ? glossary.terms.find((t) => t.id === actionDrawerTermId) ?? null : null),
+    [glossary.terms, actionDrawerTermId]
+  );
+
   const viewTitle = useMemo(() => {
     switch (filter.type) {
       case 'all':
@@ -320,31 +421,63 @@ export const App: React.FC = () => {
     }
   }, [filter, domainsById]);
 
-  const handleRunSync = useCallback(async () => {
-    setSyncing(true);
-    const res = await lexinoteApi.syncNow(glossary);
-    setSyncing(false);
-
-    if (!res.ok || !res.data) {
-      notify(res.error ?? '同步失败，请检查网络或 Token 权限');
-      return;
+  // Concurrency-safe Gist two-way sync (guards double-click & preserves local edits made while syncing)
+  const handleRunSync = useCallback(async (): Promise<SyncActionOutcome> => {
+    if (syncInFlightRef.current) {
+      return { ok: false, message: '同步正在进行中，请稍候...' };
     }
+    syncInFlightRef.current = true;
+    setSyncing(true);
 
-    setGlossary(res.data.data);
-    setDataStatus(res.data.status);
-    setSyncSettings((prev) => ({
-      gistId: res.data!.gistId,
-      hasToken: true,
-      lastSyncedAt: res.data!.syncedAt,
-      storageEncrypted: prev?.storageEncrypted ?? false,
-    }));
-    notify(res.data.summary);
-  }, [glossary, notify]);
+    const startVersion = glossaryMutationVersionRef.current;
+    const snapshot = glossaryRef.current;
 
-  const handleSelectTerm = useCallback(
+    try {
+      const res = await lexinoteApi.syncNow(snapshot);
+      if (!res.ok || !res.data) {
+        const errMsg = res.error ?? '同步失败，请检查网络或 Token 权限';
+        notify(errMsg);
+        return { ok: false, message: errMsg };
+      }
+
+      let finalData = res.data.data;
+      let finalStatus = res.data.status;
+
+      // If local edits happened while network sync was in flight, re-merge cleanly instead of clobbering
+      if (glossaryMutationVersionRef.current !== startVersion) {
+        const { merged } = syncMergeGlossaryData(glossaryRef.current, res.data.data);
+        finalData = merged;
+        const saved = await lexinoteApi.saveGlossary(merged);
+        if (saved.ok && saved.data) {
+          finalStatus = saved.data;
+        }
+      }
+
+      glossaryRef.current = finalData;
+      setGlossary(finalData);
+      setDataStatus(finalStatus);
+      setFilter((prev) => sanitizeFilterForData(prev, finalData));
+      setSyncSettings((prev) => ({
+        gistId: res.data!.gistId,
+        hasToken: true,
+        lastSyncedAt: res.data!.syncedAt,
+        storageEncrypted: prev?.storageEncrypted ?? false,
+      }));
+      notify(res.data.summary);
+      return { ok: true, message: res.data.summary };
+    } finally {
+      syncInFlightRef.current = false;
+      setSyncing(false);
+    }
+  }, [notify]);
+
+  const handleSelectTermImmediate = useCallback(
     (id: string) => {
       setIsCreating(false);
       setIsEditing(false);
+      setDiscardConfirmOpen(false);
+      setEditorDirty(false);
+      setReturnToListOnCancelEdit(false);
       setSelectedId(id);
       if (isMobile) {
         setMobileDetailOpen(true);
@@ -363,65 +496,133 @@ export const App: React.FC = () => {
     [isMobile, persistGlossary]
   );
 
+  const handleSelectTerm = useCallback(
+    (id: string) => {
+      guardUnsavedEdit(() => handleSelectTermImmediate(id));
+    },
+    [guardUnsavedEdit, handleSelectTermImmediate]
+  );
+
+  const handleStartNewTerm = useCallback(() => {
+    guardUnsavedEdit(() => {
+      setDiscardConfirmOpen(false);
+      setEditorDirty(false);
+      setReturnToListOnCancelEdit(isMobile && !mobileDetailOpen);
+      setReorderMode(false);
+      setMobileDrawerOpen(false);
+      setActionDrawerTermId(null);
+      setSettingsOpen(false);
+      setIsCreating(true);
+      setIsEditing(false);
+      if (isMobile) {
+        setMobileDetailOpen(true);
+      }
+    });
+  }, [guardUnsavedEdit, isMobile, mobileDetailOpen]);
+
+  // Desktop global shortcuts (disabled while Settings modal is open)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (settingsOpen) return;
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const key = e.key.toLowerCase();
+      if (key === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      } else if (key === 'b' && !isMobile) {
+        e.preventDefault();
+        updatePreferences({ sidebarCollapsed: !prefs.sidebarCollapsed });
+      } else if (key === 'n') {
+        e.preventDefault();
+        handleStartNewTerm();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [settingsOpen, isMobile, prefs.sidebarCollapsed, updatePreferences, handleStartNewTerm]);
+
   const handleSaveDraft = useCallback(
     (draft: TermDraft) => {
       const now = new Date().toISOString();
+      const pendingAction = pendingNavActionRef.current;
+      pendingNavActionRef.current = null;
+      setDiscardConfirmOpen(false);
+      setEditorDirty(false);
+      setReturnToListOnCancelEdit(false);
+
       if (isCreating) {
         const newId = createId('term');
-        const newEntry: TermEntry = {
-          id: newId,
-          term: draft.term,
-          zhTranslation: draft.zhTranslation,
-          plainExplanation: draft.plainExplanation,
-          domainId: draft.domainId || UNCATEGORIZED_DOMAIN_ID,
-          tags: draft.tags,
-          note: draft.note,
-          pinned: draft.pinned,
-          favorite: draft.favorite,
-          collapsed: false,
-          archived: false,
-          order: -1,
-          viewCount: 1,
-          createdAt: now,
-          updatedAt: now,
-        };
-        persistGlossary((prev) => ({
-          ...prev,
-          terms: normalizeGroupOrders([newEntry, ...prev.terms]),
-        }));
-        setSelectedId(newId);
-        lastViewedIdRef.current = newId;
+        persistGlossary((prev) => {
+          const safeDomainId = prev.domains.some((d) => d.id === draft.domainId)
+            ? draft.domainId
+            : UNCATEGORIZED_DOMAIN_ID;
+          const newEntry: TermEntry = {
+            id: newId,
+            term: draft.term,
+            zhTranslation: draft.zhTranslation,
+            plainExplanation: draft.plainExplanation,
+            domainId: safeDomainId,
+            tags: draft.tags,
+            note: draft.note,
+            pinned: draft.pinned,
+            favorite: draft.favorite,
+            collapsed: false,
+            archived: false,
+            order: -1,
+            viewCount: 1,
+            createdAt: now,
+            updatedAt: now,
+          };
+          return {
+            ...prev,
+            terms: normalizeGroupOrders([newEntry, ...prev.terms]),
+          };
+        });
         setIsCreating(false);
-        if (isMobile) {
-          setMobileTab('terms');
-          setMobileDetailOpen(true);
-        }
         notify('词条已收录');
+        if (pendingAction) {
+          pendingAction();
+        } else {
+          setSelectedId(newId);
+          lastViewedIdRef.current = newId;
+          if (isMobile) {
+            setMobileDetailOpen(true);
+          }
+        }
       } else if (draft.id) {
-        persistGlossary((prev) => ({
-          ...prev,
-          terms: normalizeGroupOrders(
-            prev.terms.map((t) =>
-              t.id === draft.id
-                ? {
-                    ...t,
-                    term: draft.term,
-                    zhTranslation: draft.zhTranslation,
-                    plainExplanation: draft.plainExplanation,
-                    domainId: draft.domainId || UNCATEGORIZED_DOMAIN_ID,
-                    tags: draft.tags,
-                    note: draft.note,
-                    pinned: draft.pinned,
-                    favorite: draft.favorite,
-                    order: t.pinned !== draft.pinned ? -1 : t.order,
-                    updatedAt: now,
-                  }
-                : t
-            )
-          ),
-        }));
+        persistGlossary((prev) => {
+          const safeDomainId = prev.domains.some((d) => d.id === draft.domainId)
+            ? draft.domainId
+            : UNCATEGORIZED_DOMAIN_ID;
+          return {
+            ...prev,
+            terms: normalizeGroupOrders(
+              prev.terms.map((t) =>
+                t.id === draft.id
+                  ? {
+                      ...t,
+                      term: draft.term,
+                      zhTranslation: draft.zhTranslation,
+                      plainExplanation: draft.plainExplanation,
+                      domainId: safeDomainId,
+                      tags: draft.tags,
+                      note: draft.note,
+                      pinned: draft.pinned,
+                      favorite: draft.favorite,
+                      order: t.pinned !== draft.pinned ? -1 : t.order,
+                      updatedAt: now,
+                    }
+                  : t
+              )
+            ),
+          };
+        });
         setIsEditing(false);
         notify('修改已保存');
+        if (pendingAction) {
+          pendingAction();
+        }
       }
     },
     [isCreating, isMobile, persistGlossary, notify]
@@ -432,25 +633,33 @@ export const App: React.FC = () => {
       const remainingVisible = visibleTerms.filter((t) => t.id !== id);
       persistGlossary((prev) => deleteTermWithTombstone(prev, id));
       setIsEditing(false);
+      setEditorDirty(false);
+      setDiscardConfirmOpen(false);
+      setActionDrawerTermId(null);
       setSelectedId(remainingVisible[0]?.id ?? null);
       if (isMobile) setMobileDetailOpen(false);
-      notify('词条已删除');
+      notify('词条已彻底删除');
     },
     [visibleTerms, isMobile, persistGlossary, notify]
   );
 
   const handleTogglePin = useCallback(
     (id: string) => {
+      const target = glossaryRef.current.terms.find((t) => t.id === id);
       persistGlossary((prev) => ({
         ...prev,
         terms: toggleTermPin(prev.terms, id),
       }));
+      if (target) {
+        notify(target.pinned ? '已取消置顶' : '已置顶词条');
+      }
     },
-    [persistGlossary]
+    [persistGlossary, notify]
   );
 
   const handleToggleFavorite = useCallback(
     (id: string) => {
+      const target = glossaryRef.current.terms.find((t) => t.id === id);
       const now = new Date().toISOString();
       persistGlossary((prev) => ({
         ...prev,
@@ -458,13 +667,16 @@ export const App: React.FC = () => {
           t.id === id ? { ...t, favorite: !t.favorite, updatedAt: now } : t
         ),
       }));
+      if (target) {
+        notify(target.favorite ? '已取消收藏' : '已加入我的收藏');
+      }
     },
-    [persistGlossary]
+    [persistGlossary, notify]
   );
 
   const handleToggleCollapsed = useCallback(
     (id: string) => {
-      const target = glossary.terms.find((t) => t.id === id);
+      const target = glossaryRef.current.terms.find((t) => t.id === id);
       persistGlossary((prev) => ({
         ...prev,
         terms: toggleTermCollapsed(prev.terms, id),
@@ -473,12 +685,12 @@ export const App: React.FC = () => {
         notify(target.collapsed ? '已恢复到主列表' : '已折叠到底部小箭头收纳');
       }
     },
-    [glossary.terms, persistGlossary, notify]
+    [persistGlossary, notify]
   );
 
   const handleToggleArchived = useCallback(
     (id: string) => {
-      const target = glossary.terms.find((t) => t.id === id);
+      const target = glossaryRef.current.terms.find((t) => t.id === id);
       persistGlossary((prev) => ({
         ...prev,
         terms: toggleTermArchived(prev.terms, id),
@@ -486,12 +698,12 @@ export const App: React.FC = () => {
       if (target) {
         const nextArchived = !target.archived;
         notify(nextArchived ? '已移入归档箱隐藏' : '已从归档箱恢复显示');
-        if (nextArchived && filter.type !== 'archived' && isMobile) {
+        if (nextArchived && filter.type !== 'archived' && isMobile && selectedId === id) {
           setMobileDetailOpen(false);
         }
       }
     },
-    [glossary.terms, filter.type, isMobile, persistGlossary, notify]
+    [filter.type, isMobile, selectedId, persistGlossary, notify]
   );
 
   const handleReorder = useCallback(
@@ -504,21 +716,41 @@ export const App: React.FC = () => {
     [persistGlossary]
   );
 
+  const handleUpdateRelations = useCallback(
+    (termId: string, nextRelations: TermRelation[]) => {
+      const now = new Date().toISOString();
+      persistGlossary((prev) => ({
+        ...prev,
+        terms: prev.terms.map((t) =>
+          t.id === termId
+            ? {
+                ...t,
+                relations: nextRelations.length > 0 ? nextRelations : undefined,
+                updatedAt: now,
+              }
+            : t
+        ),
+      }));
+    },
+    [persistGlossary]
+  );
+
   const handleAddDomain = useCallback(
-    (name: string, color: string) => {
+    (name: string, color: string): DomainItem => {
       const newDomain: DomainItem = {
         id: createId('domain'),
         name,
         color,
-        order: glossary.domains.length,
+        order: glossaryRef.current.domains.length,
       };
       persistGlossary((prev) => ({
         ...prev,
         domains: [...prev.domains, newDomain],
       }));
       notify(`已新增领域「${name}」`);
+      return newDomain;
     },
-    [glossary.domains.length, persistGlossary, notify]
+    [persistGlossary, notify]
   );
 
   const handleUpdateDomain = useCallback(
@@ -536,10 +768,52 @@ export const App: React.FC = () => {
       persistGlossary((prev) => deleteDomainSafely(prev, id));
       if (filter.type === 'domain' && filter.domainId === id) {
         setFilter({ type: 'all' });
+        setSearchQuery('');
       }
       notify('已删除领域，原词条已安全归入「未分类」');
     },
     [filter, persistGlossary, notify]
+  );
+
+  const handleSelectFilter = useCallback(
+    (next: FilterView) => {
+      guardUnsavedEdit(() => {
+        setFilter(next);
+        setSearchQuery('');
+        setReorderMode(false);
+        setIsCreating(false);
+        setIsEditing(false);
+        setEditorDirty(false);
+        setDiscardConfirmOpen(false);
+        setReturnToListOnCancelEdit(false);
+        if (isMobile) {
+          setMobileDrawerOpen(false);
+          setMobileDetailOpen(false);
+        }
+      });
+    },
+    [guardUnsavedEdit, isMobile]
+  );
+
+  const handleDataReplaced = useCallback(
+    (nextData: GlossaryData, nextStatus: DataStatusInfo, message: string) => {
+      glossaryRef.current = nextData;
+      setGlossary(nextData);
+      setDataStatus(nextStatus);
+      setSearchQuery('');
+      setReorderMode(false);
+      setFilter((prev) => sanitizeFilterForData(prev, nextData));
+      setSelectedId(nextData.terms.find((t) => !t.archived)?.id ?? nextData.terms[0]?.id ?? null);
+      setIsCreating(false);
+      setIsEditing(false);
+      setEditorDirty(false);
+      setDiscardConfirmOpen(false);
+      if (isMobile) {
+        setMobileDetailOpen(false);
+      }
+      notify(message);
+    },
+    [isMobile, notify]
   );
 
   const defaultNewDomainId =
@@ -547,10 +821,23 @@ export const App: React.FC = () => {
       ? filter.domainId
       : glossary.domains[0]?.id ?? UNCATEGORIZED_DOMAIN_ID;
 
+  const showMobileDetail = mobileDetailOpen || isCreating || isEditing;
+  const mobileOverlayOpen =
+    showMobileDetail || settingsOpen || mobileDrawerOpen || actionDrawerTerm !== null;
+
+  // Blur any focused control inside the obscured base TermList layer before aria-hidden/inert applies
+  useEffect(() => {
+    if (isMobile && mobileOverlayOpen && document.activeElement instanceof HTMLElement) {
+      if (mobileBaseLayerRef.current?.contains(document.activeElement)) {
+        document.activeElement.blur();
+      }
+    }
+  }, [isMobile, mobileOverlayOpen]);
+
   if (!loaded) {
     return (
       <div
-        className="flex h-full w-full items-center justify-center text-[13px]"
+        className="flex h-full w-full items-center justify-center text-[13.5px]"
         style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-muted)' }}
       >
         正在加载 LexiNote...
@@ -558,85 +845,64 @@ export const App: React.FC = () => {
     );
   }
 
-  // ==================== MOBILE PWA LAYOUT (< 768px) ====================
+  // ==================== MOBILE MINIMALIST FLOW (< 768px) ====================
   if (isMobile) {
-    const handleMobileTabChange = (tab: MobileTab) => {
-      setMobileTab(tab);
-      if (tab === 'new') {
-        setIsCreating(true);
-        setIsEditing(false);
-        setMobileDetailOpen(true);
-      } else {
-        setIsCreating(false);
-        setIsEditing(false);
-        setMobileDetailOpen(false);
-      }
-    };
-
-    const showFullDetail =
-      mobileTab === 'new' || (mobileTab === 'terms' && (mobileDetailOpen || isEditing));
-
     return (
-      <div className="flex h-full w-full flex-col overflow-hidden">
-        <div className="min-h-0 flex-1 overflow-hidden">
-          {mobileTab === 'settings' ? (
-            <SettingsModal
-              open
-              fullScreen
-              initialTab="appearance"
-              preferences={prefs}
-              systemPrefersDark={systemPrefersDark}
-              dataStatus={dataStatus}
-              glossaryData={glossary}
-              aiSettings={aiSettings}
-              syncSettings={syncSettings}
-              syncing={syncing}
-              onClose={() => setMobileTab('terms')}
-              onUpdatePreferences={updatePreferences}
-              onResetLayout={() => undefined}
-              onDataReplaced={(nextData, nextStatus, message) => {
-                setGlossary(nextData);
-                setDataStatus(nextStatus);
-                setSelectedId(nextData.terms[0]?.id ?? null);
-                notify(message);
-              }}
-              onAISettingsUpdated={setAiSettings}
-              onSyncSettingsUpdated={setSyncSettings}
-              onRunSync={handleRunSync}
-              onNotify={notify}
-            />
-          ) : mobileTab === 'categories' ? (
-            <Sidebar
-              width={0}
-              fullWidth
-              domains={glossary.domains}
-              totalCount={activeTerms.length}
-              pinnedCount={pinnedCount}
-              favoriteCount={favoriteCount}
-              archivedCount={archivedCount}
-              domainCounts={domainCounts}
-              tagCounts={tagCounts}
-              filter={filter}
-              themeMode={prefs.themeMode}
-              presetTheme={prefs.theme}
-              hasSyncToken={Boolean(syncSettings?.hasToken)}
-              syncing={syncing}
-              onSelectFilter={(next) => {
-                setFilter(next);
-                setMobileTab('terms');
-                setMobileDetailOpen(false);
-              }}
-              onAddDomain={handleAddDomain}
-              onUpdateDomain={handleUpdateDomain}
-              onDeleteDomain={handleDeleteDomain}
-              onQuickPresetTheme={(theme: PresetThemeId) =>
-                updatePreferences({ themeMode: 'preset', theme })
-              }
-              onQuickSystemTheme={() => updatePreferences({ themeMode: 'system' })}
-              onQuickSync={() => void handleRunSync()}
-              onOpenSettings={() => setMobileTab('settings')}
-            />
-          ) : showFullDetail ? (
+      <div
+        className="relative h-full w-full overflow-hidden"
+        style={{ backgroundColor: 'var(--bg-canvas)' }}
+      >
+        {/* Base Layer: TermList stays mounted permanently so scroll & collapsedOpen never reset */}
+        <div
+          ref={mobileBaseLayerRef}
+          className="h-full w-full"
+          aria-hidden={mobileOverlayOpen}
+          inert={mobileOverlayOpen}
+        >
+          <TermList
+            width={0}
+            isMobile
+            isArchivedView={filter.type === 'archived'}
+            sidebarCollapsed={false}
+            viewTitle={viewTitle}
+            terms={visibleTerms}
+            domainsById={domainsById}
+            selectedId={null}
+            activeActionTermId={actionDrawerTermId}
+            searchQuery={searchQuery}
+            sortMode={prefs.sortMode}
+            reorderMode={reorderMode}
+            hasSyncToken={Boolean(syncSettings?.hasToken)}
+            syncing={syncing}
+            searchInputRef={searchInputRef}
+            onExpandSidebar={() => {
+              setReorderMode(false);
+              setMobileDrawerOpen(true);
+            }}
+            onSearchChange={setSearchQuery}
+            onSortModeChange={(sortMode: SortMode) => {
+              if (sortMode !== 'manual') setReorderMode(false);
+              updatePreferences({ sortMode });
+            }}
+            onToggleReorderMode={setReorderMode}
+            onSelectTerm={handleSelectTerm}
+            onOpenTermActions={openTermActionMenu}
+            onNewTerm={handleStartNewTerm}
+            onTogglePin={handleTogglePin}
+            onToggleFavorite={handleToggleFavorite}
+            onToggleCollapsed={handleToggleCollapsed}
+            onToggleArchived={handleToggleArchived}
+            onReorder={handleReorder}
+            onQuickSync={() => void handleRunSync()}
+          />
+        </div>
+
+        {/* Stacked Full-Screen Reading / Editing Layer */}
+        {showMobileDetail && (
+          <div
+            className="absolute inset-0 z-20 flex flex-col overflow-hidden"
+            style={{ backgroundColor: 'var(--bg-canvas)' }}
+          >
             <TermDetail
               term={selectedTerm}
               isMobile
@@ -644,75 +910,148 @@ export const App: React.FC = () => {
               isEditing={isEditing}
               defaultDomainId={defaultNewDomainId}
               domains={glossary.domains}
+              domainsById={domainsById}
+              allTerms={glossary.terms}
               allTags={allTags}
               aiSettings={aiSettings}
+              discardConfirmOpen={discardConfirmOpen}
+              shortcutsDisabled={settingsOpen || mobileDrawerOpen || actionDrawerTerm !== null}
+              onDirtyChange={setEditorDirty}
+              onRequestCancelEdit={requestCancelEdit}
+              onCloseDiscardConfirm={closeDiscardConfirm}
+              onConfirmDiscardEdit={exitEditImmediately}
               onBackMobile={() => {
-                setIsCreating(false);
-                setIsEditing(false);
                 setMobileDetailOpen(false);
-                setMobileTab('terms');
               }}
+              onOpenMobileActions={openTermActionMenu}
+              actionMenuOpen={actionDrawerTermId !== null && showMobileDetail}
+              onQuickAddDomain={handleAddDomain}
               onStartEdit={() => {
+                setReturnToListOnCancelEdit(false);
                 setIsCreating(false);
                 setIsEditing(true);
               }}
-              onCancelEdit={() => {
-                setIsCreating(false);
-                setIsEditing(false);
-                if (mobileTab === 'new') {
-                  setMobileTab('terms');
-                  setMobileDetailOpen(false);
-                }
-              }}
+              onCancelEdit={exitEditImmediately}
               onSaveDraft={handleSaveDraft}
               onDeleteTerm={handleDeleteTerm}
               onTogglePin={handleTogglePin}
               onToggleFavorite={handleToggleFavorite}
               onToggleCollapsed={handleToggleCollapsed}
               onToggleArchived={handleToggleArchived}
+              onUpdateRelations={handleUpdateRelations}
+              onJumpToTerm={handleSelectTerm}
               onSelectTag={(tag) => {
-                setFilter({ type: 'tag', tag });
-                setMobileDetailOpen(false);
-                setMobileTab('terms');
+                handleSelectFilter({ type: 'tag', tag });
               }}
-              onNewTerm={() => handleMobileTabChange('new')}
+              onNewTerm={handleStartNewTerm}
               onNotify={notify}
             />
-          ) : (
-            <TermList
-              width={0}
-              isMobile
-              isArchivedView={filter.type === 'archived'}
-              sidebarCollapsed={false}
-              viewTitle={viewTitle}
-              terms={visibleTerms}
-              domainsById={domainsById}
-              selectedId={null}
-              searchQuery={searchQuery}
-              sortMode={prefs.sortMode}
-              hasSyncToken={Boolean(syncSettings?.hasToken)}
+          </div>
+        )}
+
+        {/* Stacked Full-Screen Settings Layer */}
+        {settingsOpen && (
+          <div
+            className="absolute inset-0 z-30 flex flex-col overflow-hidden"
+            style={{ backgroundColor: 'var(--bg-canvas)' }}
+          >
+            <SettingsModal
+              open={settingsOpen}
+              fullScreen
+              initialTab={settingsTab}
+              preferences={prefs}
+              systemPrefersDark={systemPrefersDark}
+              dataStatus={dataStatus}
+              glossaryData={glossary}
+              aiSettings={aiSettings}
+              syncSettings={syncSettings}
               syncing={syncing}
-              searchInputRef={searchInputRef}
-              onExpandSidebar={() => setMobileTab('categories')}
-              onSearchChange={setSearchQuery}
-              onSortModeChange={(sortMode: SortMode) => updatePreferences({ sortMode })}
-              onSelectTerm={handleSelectTerm}
-              onNewTerm={() => handleMobileTabChange('new')}
-              onTogglePin={handleTogglePin}
-              onToggleFavorite={handleToggleFavorite}
-              onToggleCollapsed={handleToggleCollapsed}
-              onToggleArchived={handleToggleArchived}
-              onReorder={handleReorder}
-              onQuickSync={() => void handleRunSync()}
+              onClose={() => setSettingsOpen(false)}
+              onUpdatePreferences={updatePreferences}
+              onResetLayout={() => undefined}
+              onDataReplaced={handleDataReplaced}
+              onAISettingsUpdated={setAiSettings}
+              onSyncSettingsUpdated={setSyncSettings}
+              onRunSync={handleRunSync}
+              onNotify={notify}
             />
-          )}
-        </div>
+          </div>
+        )}
 
-        <MobileNavBar activeTab={mobileTab} onSelectTab={handleMobileTabChange} />
+        {/* Left Slide-Out Navigation Drawer ('☰') */}
+        {mobileDrawerOpen && (
+          <div
+            className="fixed inset-0 z-40 flex animate-backdrop-in"
+            style={{ backgroundColor: 'rgba(0, 0, 0, 0.42)' }}
+            onClick={() => setMobileDrawerOpen(false)}
+            role="dialog"
+            aria-modal="true"
+            aria-label="主导航抽屉"
+          >
+            <div
+              className="animate-drawer-left h-full w-[82vw] max-w-[320px] shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <Sidebar
+                width={0}
+                drawerMode
+                domains={glossary.domains}
+                totalCount={activeTerms.length}
+                pinnedCount={pinnedCount}
+                favoriteCount={favoriteCount}
+                archivedCount={archivedCount}
+                domainCounts={domainCounts}
+                tagCounts={tagCounts}
+                filter={filter}
+                themeMode={prefs.themeMode}
+                presetTheme={prefs.theme}
+                hasSyncToken={Boolean(syncSettings?.hasToken)}
+                syncing={syncing}
+                onSelectFilter={handleSelectFilter}
+                onCloseDrawer={() => setMobileDrawerOpen(false)}
+                onAddDomain={handleAddDomain}
+                onUpdateDomain={handleUpdateDomain}
+                onDeleteDomain={handleDeleteDomain}
+                onQuickPresetTheme={(theme: PresetThemeId) =>
+                  updatePreferences({ themeMode: 'preset', theme })
+                }
+                onQuickSystemTheme={() => updatePreferences({ themeMode: 'system' })}
+                onQuickSync={() => void handleRunSync()}
+                onOpenSettings={() => {
+                  setMobileDrawerOpen(false);
+                  setSettingsTab('appearance');
+                  setSettingsOpen(true);
+                }}
+              />
+            </div>
+          </div>
+        )}
 
+        {/* Contextual Anchored Quick-Action Popover Menu (opens right at the triggering '⋯') */}
+        <TermActionDrawer
+          term={actionDrawerTerm}
+          domain={actionDrawerTerm ? domainsById[actionDrawerTerm.domainId] : undefined}
+          anchorRect={actionAnchorRect}
+          onClose={closeTermActionMenu}
+          onTogglePin={handleTogglePin}
+          onToggleFavorite={handleToggleFavorite}
+          onToggleCollapsed={handleToggleCollapsed}
+          onToggleArchived={handleToggleArchived}
+          onEditTerm={(t) => {
+            setSelectedId(t.id);
+            setReturnToListOnCancelEdit(!mobileDetailOpen);
+            setIsCreating(false);
+            setIsEditing(true);
+            setMobileDetailOpen(true);
+          }}
+          onDeleteTerm={handleDeleteTerm}
+          onNotify={notify}
+        />
+
+        {/* Wrapped Responsive Mobile Toast */}
         {toast && (
           <div
-            className="fixed bottom-16 left-1/2 z-50 -translate-x-1/2 whitespace-nowrap rounded-lg px-4 py-2 text-[12.5px]"
+            className="fixed bottom-5 left-1/2 z-50 max-w-[calc(100vw-2rem)] -translate-x-1/2 rounded-xl px-4 py-2.5 text-center text-[13px] leading-snug break-words shadow-lg"
             style={{
               backgroundColor: 'var(--text-primary)',
               color: 'var(--bg-canvas)',
@@ -744,11 +1083,7 @@ export const App: React.FC = () => {
             presetTheme={prefs.theme}
             hasSyncToken={Boolean(syncSettings?.hasToken)}
             syncing={syncing}
-            onSelectFilter={(next) => {
-              setFilter(next);
-              setIsCreating(false);
-              setIsEditing(false);
-            }}
+            onSelectFilter={handleSelectFilter}
             onCollapse={() => updatePreferences({ sidebarCollapsed: true })}
             onAddDomain={handleAddDomain}
             onUpdateDomain={handleUpdateDomain}
@@ -787,10 +1122,7 @@ export const App: React.FC = () => {
         onSearchChange={setSearchQuery}
         onSortModeChange={(sortMode: SortMode) => updatePreferences({ sortMode })}
         onSelectTerm={handleSelectTerm}
-        onNewTerm={() => {
-          setIsCreating(true);
-          setIsEditing(false);
-        }}
+        onNewTerm={handleStartNewTerm}
         onTogglePin={handleTogglePin}
         onToggleFavorite={handleToggleFavorite}
         onToggleCollapsed={handleToggleCollapsed}
@@ -809,27 +1141,33 @@ export const App: React.FC = () => {
         isEditing={isEditing}
         defaultDomainId={defaultNewDomainId}
         domains={glossary.domains}
+        domainsById={domainsById}
+        allTerms={glossary.terms}
         allTags={allTags}
         aiSettings={aiSettings}
+        discardConfirmOpen={discardConfirmOpen}
+        shortcutsDisabled={settingsOpen}
+        onDirtyChange={setEditorDirty}
+        onRequestCancelEdit={requestCancelEdit}
+        onCloseDiscardConfirm={closeDiscardConfirm}
+        onConfirmDiscardEdit={exitEditImmediately}
+        onQuickAddDomain={handleAddDomain}
         onStartEdit={() => {
+          setReturnToListOnCancelEdit(false);
           setIsCreating(false);
           setIsEditing(true);
         }}
-        onCancelEdit={() => {
-          setIsCreating(false);
-          setIsEditing(false);
-        }}
+        onCancelEdit={exitEditImmediately}
         onSaveDraft={handleSaveDraft}
         onDeleteTerm={handleDeleteTerm}
         onTogglePin={handleTogglePin}
         onToggleFavorite={handleToggleFavorite}
         onToggleCollapsed={handleToggleCollapsed}
         onToggleArchived={handleToggleArchived}
-        onSelectTag={(tag) => setFilter({ type: 'tag', tag })}
-        onNewTerm={() => {
-          setIsCreating(true);
-          setIsEditing(false);
-        }}
+        onUpdateRelations={handleUpdateRelations}
+        onJumpToTerm={handleSelectTerm}
+        onSelectTag={(tag) => handleSelectFilter({ type: 'tag', tag })}
+        onNewTerm={handleStartNewTerm}
         onNotify={notify}
       />
 
@@ -852,14 +1190,7 @@ export const App: React.FC = () => {
             listWidth: DEFAULT_UI_PREFERENCES.listWidth,
           })
         }
-        onDataReplaced={(nextData, nextStatus, message) => {
-          setGlossary(nextData);
-          setDataStatus(nextStatus);
-          setSelectedId(nextData.terms[0]?.id ?? null);
-          setIsCreating(false);
-          setIsEditing(false);
-          notify(message);
-        }}
+        onDataReplaced={handleDataReplaced}
         onAISettingsUpdated={setAiSettings}
         onSyncSettingsUpdated={setSyncSettings}
         onRunSync={handleRunSync}
@@ -868,7 +1199,7 @@ export const App: React.FC = () => {
 
       {toast && (
         <div
-          className="fixed bottom-5 right-5 z-50 rounded-lg px-4 py-2 text-[12.5px]"
+          className="fixed bottom-5 right-5 z-50 max-w-sm rounded-lg px-4 py-2 text-[12.5px] break-words shadow-lg"
           style={{
             backgroundColor: 'var(--text-primary)',
             color: 'var(--bg-canvas)',

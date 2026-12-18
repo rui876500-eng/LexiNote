@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron';
+import { resolveActiveThemeColors } from '../src/shared/themePalette';
 import {
   AIGenerateRequest,
   AISettingsSaveInput,
@@ -44,6 +45,10 @@ function resolveWindowIcon(): string | undefined {
 function createWindow(): void {
   const savedBounds = store.loadWindowBounds();
   const iconPath = resolveWindowIcon();
+  const initialBg = resolveActiveThemeColors(
+    store.loadPreferences(),
+    nativeTheme.shouldUseDarkColors
+  ).canvas;
 
   mainWindow = new BrowserWindow({
     width: savedBounds?.width ?? 1160,
@@ -54,7 +59,7 @@ function createWindow(): void {
     minHeight: 540,
     title: 'LexiNote',
     icon: iconPath,
-    backgroundColor: '#F4F7F7',
+    backgroundColor: initialBg,
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -172,6 +177,15 @@ function registerIpcHandlers(): void {
         return { ok: true, canceled: true };
       }
       const imported = store.importFromFile(result.filePaths[0], mode);
+      return { ok: true, data: imported };
+    } catch (err) {
+      return { ok: false, error: getErrorMessage(err) };
+    }
+  });
+
+  ipcMain.handle('glossary:importJsonText', async (_event, rawJson: string, mode: ImportMode) => {
+    try {
+      const imported = store.importFromJsonString(rawJson, mode);
       return { ok: true, data: imported };
     } catch (err) {
       return { ok: false, error: getErrorMessage(err) };

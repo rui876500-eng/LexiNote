@@ -281,11 +281,16 @@ export class GlossaryFileStore {
     return this.loadGlossary();
   }
 
-  importFromFile(
-    filePath: string,
+  importFromJsonString(
+    rawJson: string,
     mode: ImportMode
   ): { data: GlossaryData; status: DataStatusInfo; importedCount: number } {
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as unknown;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(rawJson) as unknown;
+    } catch {
+      throw new Error('JSON 文本格式有误，无法解析，请确认内容完整无缺。');
+    }
     const incoming = validateGlossaryData(raw);
     const { data: current } = this.loadGlossary();
 
@@ -297,6 +302,13 @@ export class GlossaryFileStore {
     const { merged, importedCount } = mergeGlossaryData(current, incoming);
     const status = this.saveGlossary(merged, true);
     return { data: merged, status, importedCount };
+  }
+
+  importFromFile(
+    filePath: string,
+    mode: ImportMode
+  ): { data: GlossaryData; status: DataStatusInfo; importedCount: number } {
+    return this.importFromJsonString(fs.readFileSync(filePath, 'utf-8'), mode);
   }
 
   exportJsonToFile(data: GlossaryData, targetPath: string): string {

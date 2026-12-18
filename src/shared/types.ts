@@ -1,4 +1,4 @@
-export type PresetThemeId = 'celadon' | 'cloud' | 'forest' | 'pine-night' | 'slate-night';
+export type PresetThemeId = 'light' | 'dark';
 export type ThemeMode = 'preset' | 'system' | 'custom';
 export type FontScale = 'sm' | 'md' | 'lg';
 export type SortMode = 'manual' | 'alpha' | 'created' | 'updated' | 'views';
@@ -39,6 +39,24 @@ export interface DomainItem {
   order: number;
 }
 
+export const RELATION_PRESET_LABELS = [
+  '相关',
+  '对比',
+  '易混淆',
+  '属于',
+  '包含',
+  '前置概念',
+  '应用场景',
+  '类比',
+] as const;
+
+export interface TermRelation {
+  id: string;
+  targetLabel: string;   // 目标概念名（可关联已有词条，也可自由填写任意概念）
+  relation: string;      // 关系标签（如：对比、属于、前置概念、应用场景、类比）
+  targetTermId?: string; // 关联词库已有词条 ID（点击图谱节点可直接跳转）
+}
+
 export interface TermEntry {
   id: string;
   term: string;
@@ -47,6 +65,7 @@ export interface TermEntry {
   domainId: string;
   tags: string[];
   note: string;
+  relations?: TermRelation[]; // 可选关系思维图谱节点（默认隐藏，主动展开）
   pinned: boolean;
   favorite: boolean;
   collapsed?: boolean; // 轻度隐藏：收拢到当前列表底端小箭头
@@ -87,10 +106,10 @@ export interface UIPreferences {
 }
 
 export const DEFAULT_UI_PREFERENCES: UIPreferences = {
-  themeMode: 'preset',
-  theme: 'celadon',
-  systemLightTheme: 'celadon',
-  systemDarkTheme: 'pine-night',
+  themeMode: 'system',
+  theme: 'light',
+  systemLightTheme: 'light',
+  systemDarkTheme: 'dark',
   activeCustomThemeId: null,
   customThemes: [],
   fontScale: 'md',
@@ -173,6 +192,10 @@ export interface LexiNoteApi {
   openDataDir: () => Promise<ActionResult>;
   exportJson: (data: GlossaryData) => Promise<ActionResult<string>>;
   importJson: (mode: ImportMode) => Promise<ActionResult<{ data: GlossaryData; status: DataStatusInfo; importedCount: number }>>;
+  importJsonText: (
+    rawJson: string,
+    mode: ImportMode
+  ) => Promise<ActionResult<{ data: GlossaryData; status: DataStatusInfo; importedCount: number }>>;
   exportMarkdown: (data: GlossaryData) => Promise<ActionResult<string>>;
   loadPreferences: () => Promise<ActionResult<UIPreferences>>;
   savePreferences: (prefs: UIPreferences) => Promise<ActionResult>;

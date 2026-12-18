@@ -79,4 +79,34 @@ describe('GlossaryFileStore', () => {
     expect(imported.data.terms.some((t) => t.id === 'imported-extra')).toBe(true);
     expect(imported.status.backupCount).toBeGreaterThanOrEqual(1);
   });
+
+  it('supports JSON text paste import (merge, replace, and invalid JSON rejection)', () => {
+    const configDir = createTempDir();
+    const store = new GlossaryFileStore(configDir);
+    const { data } = store.loadGlossary();
+
+    const payload = JSON.stringify({
+      schemaVersion: 1,
+      domains: data.domains,
+      terms: [
+        {
+          ...data.terms[0],
+          id: 'pasted-term-1',
+          term: 'Backpressure',
+          zhTranslation: '背压',
+          plainExplanation: '下游处理不过来时通知上游慢点发数据。',
+        },
+      ],
+    });
+
+    const merged = store.importFromJsonString(payload, 'merge');
+    expect(merged.importedCount).toBe(1);
+    expect(merged.data.terms.some((t) => t.id === 'pasted-term-1')).toBe(true);
+
+    const replaced = store.importFromJsonString(payload, 'replace');
+    expect(replaced.data.terms).toHaveLength(1);
+    expect(replaced.data.terms[0].id).toBe('pasted-term-1');
+
+    expect(() => store.importFromJsonString('{bad json', 'merge')).toThrow('JSON');
+  });
 });

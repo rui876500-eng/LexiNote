@@ -1,8 +1,8 @@
 {
   "name": "lexinote",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "author": "rui876500-eng",
-  "description": "LexiNote — 跨领域专业名词大白话收录与查阅工具（Windows 桌面 .exe + Android 原生 .apk）",
+  "description": "LexiNote — 跨领域专业名词收录与查阅工具（Windows 桌面 .exe + Android 原生 .apk）",
   "private": true,
   "main": "dist-electron/main.cjs",
   "scripts": {
@@ -68,7 +68,6 @@
     "@capacitor/core": "^7.6.11",
     "@capacitor/filesystem": "^7.1.9",
     "@capacitor/share": "^7.0.4",
-    "@capacitor/status-bar": "^7.0.6",
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",

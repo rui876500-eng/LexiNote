@@ -10,7 +10,7 @@ exports.default = async function afterPack(context) {
     icon: iconPath,
     'version-string': {
       ProductName: 'LexiNote',
-      FileDescription: 'LexiNote — 跨领域专业名词大白话词典',
+      FileDescription: 'LexiNote — 跨领域专业名词词典',
       OriginalFilename: 'LexiNote.exe',
       InternalName: 'LexiNote',
     },

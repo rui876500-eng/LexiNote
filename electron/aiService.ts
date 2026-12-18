@@ -1,5 +1,10 @@
 import { safeStorage } from 'electron';
-import { parseAIResponse } from '../src/shared/termLogic';
+import {
+  AI_SYSTEM_PROMPT,
+  formatAIHttpError,
+  isLocalOrLanBaseUrl,
+  parseAIResponse,
+} from '../src/shared/termLogic';
 import {
   AIGenerateRequest,
   AIGenerateResult,
@@ -7,16 +12,6 @@ import {
   AISettingsSaveInput,
 } from '../src/shared/types';
 import { GlossaryFileStore, StoredAIConfig } from './store';
-
-const SYSTEM_PROMPT = [
-  '你是一位擅长把专业术语讲成“人话”的知识整理助手。',
-  '用户会提供一个专业名词（以及可能所属的领域），请严格输出一个 JSON 对象，不要包含多余寒暄。',
-  'JSON 字段要求：',
-  '1. "zhTranslation": 准确、通行、简洁的中文译名（若原词本身是中文，则给出最标准简明的中文概念名）。',
-  '2. "plainExplanation": 用 2~4 句极通俗的大白话解释这个概念到底是什么，优先附带一个贴近日常生活的简短类比；不要用另一个生僻术语去解释它。',
-  '3. "noteSuggestion": 一句简短的补充备注（例如常见出现场景或最容易混淆的点，35 字以内）。',
-  '只输出合法 JSON，格式如：{"zhTranslation":"...","plainExplanation":"...","noteSuggestion":"..."}',
-].join('\n');
 
 function decryptApiKey(ai: StoredAIConfig): string {
   if (ai.encryptedApiKeyBase64 && safeStorage.isEncryptionAvailable()) {
@@ -97,20 +92,23 @@ async function callOpenAICompatible(
       model: model || 'gpt-4o-mini',
       temperature: 0.4,
       messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'system', content: AI_SYSTEM_PROMPT },
         { role: 'user', content: userPrompt },
       ],
     }),
   });
 
+  const bodyText = await res.text().catch(() => '');
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`接口请求失败 (${res.status})：${text.slice(0, 160) || res.statusText}`);
+    throw new Error(formatAIHttpError(res.status, bodyText || res.statusText, '接口'));
   }
 
-  const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
+  let data: { choices?: Array<{ message?: { content?: string } }> };
+  try {
+    data = JSON.parse(bodyText) as { choices?: Array<{ message?: { content?: string } }> };
+  } catch {
+    throw new Error('接口返回了非 JSON 内容，请检查 Base URL 是否正确。');
+  }
   const content = data.choices?.[0]?.message?.content;
   if (!content) {
     throw new Error('模型返回内容为空，请检查模型名称或接口地址。');
@@ -140,7 +138,7 @@ async function callGeminiNative(
     signal: AbortSignal.timeout(30000),
     body: JSON.stringify({
       systemInstruction: {
-        parts: [{ text: SYSTEM_PROMPT }],
+        parts: [{ text: AI_SYSTEM_PROMPT }],
       },
       contents: [
         {
@@ -155,14 +153,19 @@ async function callGeminiNative(
     }),
   });
 
+  const bodyText = await res.text().catch(() => '');
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`Gemini 请求失败 (${res.status})：${text.slice(0, 160) || res.statusText}`);
+    throw new Error(formatAIHttpError(res.status, bodyText || res.statusText, 'Gemini '));
   }
 
-  const data = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
+  let data: { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
+  try {
+    data = JSON.parse(bodyText) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+  } catch {
+    throw new Error('Gemini 接口返回了非 JSON 内容，请检查 Base URL 是否正确。');
+  }
   const content = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('');
   if (!content) {
     throw new Error('Gemini 返回内容为空，请检查模型名称。');
@@ -185,14 +188,14 @@ export async function generateTermWithAI(
   }
 
   const apiKey = decryptApiKey(ai);
-  const isLocalHost = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(ai.baseUrl);
+  const isLocalHost = isLocalOrLanBaseUrl(ai.baseUrl);
   if (!apiKey && !isLocalHost) {
     throw new Error('尚未填写 API Key，请先在「设置 → AI 辅助」中保存密钥。');
   }
 
   const userPrompt = req.domainName
-    ? `专业名词：${term}\n所属领域：${req.domainName}\n请给出中文译名、大白话解释与简短备注建议。`
-    : `专业名词：${term}\n请给出中文译名、大白话解释与简短备注建议。`;
+    ? `专业名词：${term}\n所属领域：${req.domainName}\n请给出中文译名、清晰解释与简短备注建议。`
+    : `专业名词：${term}\n请给出中文译名、清晰解释与简短备注建议。`;
 
   const rawText =
     ai.provider === 'gemini'
@@ -205,7 +208,7 @@ export async function generateTermWithAI(
 export async function testAIConnection(store: GlossaryFileStore): Promise<string> {
   const { ai } = store.readConfig();
   const apiKey = decryptApiKey(ai);
-  const isLocalHost = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(ai.baseUrl);
+  const isLocalHost = isLocalOrLanBaseUrl(ai.baseUrl);
   if (!apiKey && !isLocalHost) {
     throw new Error('尚未填写 API Key，无法测试连接。');
   }
@@ -216,13 +219,13 @@ export async function testAIConnection(store: GlossaryFileStore): Promise<string
           ai.baseUrl,
           ai.model,
           apiKey,
-          '专业名词：Cache\n所属领域：计算机\n请按 JSON 格式返回简短中文译名和大白话解释。'
+          '专业名词：Cache\n所属领域：计算机\n请按 JSON 格式返回简短中文译名和解释。'
         )
       : await callOpenAICompatible(
           ai.baseUrl,
           ai.model,
           apiKey,
-          '专业名词：Cache\n所属领域：计算机\n请按 JSON 格式返回简短中文译名和大白话解释。'
+          '专业名词：Cache\n所属领域：计算机\n请按 JSON 格式返回简短中文译名和解释。'
         );
 
   const parsed = parseAIResponse(rawText);

@@ -18,6 +18,8 @@ const api: LexiNoteApi = {
   openDataDir: () => ipcRenderer.invoke('glossary:openDataDir'),
   exportJson: (data: GlossaryData) => ipcRenderer.invoke('glossary:exportJson', data),
   importJson: (mode: ImportMode) => ipcRenderer.invoke('glossary:importJson', mode),
+  importJsonText: (rawJson: string, mode: ImportMode) =>
+    ipcRenderer.invoke('glossary:importJsonText', rawJson, mode),
   exportMarkdown: (data: GlossaryData) => ipcRenderer.invoke('glossary:exportMarkdown', data),
   loadPreferences: () => ipcRenderer.invoke('prefs:load'),
   savePreferences: (prefs: UIPreferences) => ipcRenderer.invoke('prefs:save', prefs),

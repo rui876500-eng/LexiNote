@@ -22,6 +22,10 @@ export function createSeedGlossaryData(): GlossaryData {
         domainId: 'domain-cs',
         tags: ['高频', '接口设计'],
         note: '常见于后端 API 设计与分布式系统重试场景。',
+        relations: [
+          { id: 'rel-seed-1', relation: '类比', targetLabel: '电梯按钮' },
+          { id: 'rel-seed-2', relation: '应用场景', targetLabel: '支付防重复扣款' },
+        ],
         pinned: true,
         favorite: true,
         order: 0,
@@ -38,6 +42,19 @@ export function createSeedGlossaryData(): GlossaryData {
         domainId: 'domain-econ',
         tags: ['决策', '高频'],
         note: '做决定时只看未来收益，别被过去的投入绑架。',
+        relations: [
+          {
+            id: 'rel-seed-3',
+            relation: '对比',
+            targetLabel: '机会成本',
+          },
+          {
+            id: 'rel-seed-4',
+            relation: '相关',
+            targetLabel: '奥卡姆剃刀',
+            targetTermId: 'seed-occams-razor',
+          },
+        ],
         pinned: true,
         favorite: false,
         order: 1,

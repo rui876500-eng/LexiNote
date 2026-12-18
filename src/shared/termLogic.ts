@@ -5,6 +5,7 @@ import {
   GlossaryData,
   SortMode,
   TermEntry,
+  TermRelation,
   UNCATEGORIZED_DOMAIN_ID,
 } from './types';
 
@@ -14,6 +15,118 @@ const zhCollator = new Intl.Collator('zh-CN', {
 });
 
 const TOMBSTONE_MAX_AGE_MS = 180 * 24 * 60 * 60 * 1000;
+
+export const AI_SYSTEM_PROMPT = [
+  '你是一位擅长把专业术语讲清楚的知识整理助手。',
+  '用户会提供一个专业名词（以及可能所属的领域），请严格输出一个 JSON 对象，不要包含多余寒暄。',
+  'JSON 字段要求：',
+  '1. "zhTranslation": 准确、通行、简洁的中文译名（若原词本身是中文，则给出最标准简明的中文概念名）。',
+  '2. "plainExplanation": 用 2~4 句清晰通俗的语言解释这个概念的核心含义，优先附带一个贴近日常生活的简短例子；避免用生僻术语堆砌解释。',
+  '3. "noteSuggestion": 一句简短的补充备注（例如常见出现场景或最容易混淆的点，35 字以内）。',
+  '只输出合法 JSON，格式如：{"zhTranslation":"...","plainExplanation":"...","noteSuggestion":"..."}',
+].join('\n');
+
+export function formatAIHttpError(status: number, bodyText: string, providerLabel: string): string {
+  let detail = bodyText.trim();
+  try {
+    const parsed = JSON.parse(bodyText) as { error?: { message?: string } | string; message?: string };
+    if (typeof parsed.error === 'string' && parsed.error.trim()) {
+      detail = parsed.error.trim();
+    } else if (parsed.error && typeof parsed.error === 'object' && parsed.error.message) {
+      detail = parsed.error.message.trim();
+    } else if (parsed.message) {
+      detail = parsed.message.trim();
+    }
+  } catch {
+    // keep raw detail
+  }
+
+  let hint = '';
+  if (status === 401 || status === 403) {
+    hint = '（API Key 无效或无访问权限）';
+  } else if (status === 404) {
+    hint = '（接口地址 Base URL 或模型名称不存在）';
+  } else if (status === 429) {
+    hint = '（请求过于频繁或额度不足）';
+  }
+
+  const brief = detail ? `：${detail.slice(0, 180)}` : '';
+  return `${providerLabel}请求失败 (${status})${hint}${brief}`;
+}
+
+export function isLocalOrLanBaseUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host.endsWith('.local')
+    ) {
+      return true;
+    }
+    if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+    if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+    const match172 = /^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host);
+    if (match172) {
+      const second = Number(match172[1]);
+      if (second >= 16 && second <= 31) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/** Split tag text by English/Chinese commas, enumeration commas, semicolons, and newlines. */
+export function splitTagInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of raw.split(/[,，、;；\r\n]+/)) {
+    const clean = part.trim().replace(/^#+/, '').trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    result.push(clean);
+  }
+  return result;
+}
+
+export function formatTermHeading(term: Pick<TermEntry, 'term' | 'zhTranslation'>): string {
+  const zh = term.zhTranslation.trim();
+  const orig = term.term.trim();
+  if (zh && orig) return `${zh}（${orig}）`;
+  return zh || orig;
+}
+
+export function formatTermCopyText(
+  term: Pick<TermEntry, 'term' | 'zhTranslation' | 'plainExplanation' | 'note'>
+): string {
+  const heading = formatTermHeading(term);
+  return [
+    heading,
+    term.plainExplanation.trim(),
+    term.note.trim() ? `备注：${term.note.trim()}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+/** Ensure active filter never points at a deleted domain or vanished tag (prevents fake empty lists). */
+export function sanitizeFilterForData(filter: FilterView, data: GlossaryData): FilterView {
+  if (filter.type === 'domain') {
+    const exists = data.domains.some((d) => d.id === filter.domainId);
+    return exists ? filter : { type: 'all' };
+  }
+  if (filter.type === 'tag') {
+    const exists = data.terms.some((t) => !t.archived && t.tags.includes(filter.tag));
+    return exists ? filter : { type: 'all' };
+  }
+  return filter;
+}
 
 export function normalizeGroupOrders(terms: TermEntry[]): TermEntry[] {
   const pinned = terms
@@ -37,17 +150,48 @@ export function matchesSearchQuery(term: TermEntry, query: string): boolean {
   const trimmed = query.trim().toLowerCase();
   if (!trimmed) return true;
   const tokens = trimmed.split(/\s+/).filter(Boolean);
+  const relationTokens = (term.relations ?? []).flatMap((r) => [r.targetLabel, r.relation]);
   const haystack = [
     term.term,
     term.zhTranslation,
     term.plainExplanation,
     term.note,
     ...term.tags,
+    ...relationTokens,
   ]
     .join('\n')
     .toLowerCase();
 
   return tokens.every((token) => haystack.includes(token));
+}
+
+export interface IncomingTermRelation {
+  id: string;
+  sourceTermId: string;
+  sourceLabel: string;
+  relation: string;
+}
+
+/** Find other non-archived terms whose relation graph points to currentTermId. */
+export function getIncomingRelations(
+  allTerms: TermEntry[],
+  currentTermId: string
+): IncomingTermRelation[] {
+  const incoming: IncomingTermRelation[] = [];
+  for (const t of allTerms) {
+    if (t.id === currentTermId || t.archived) continue;
+    for (const rel of t.relations ?? []) {
+      if (rel.targetTermId === currentTermId) {
+        incoming.push({
+          id: `in-${t.id}-${rel.id}`,
+          sourceTermId: t.id,
+          sourceLabel: (t.zhTranslation || t.term).trim(),
+          relation: rel.relation || '相关',
+        });
+      }
+    }
+  }
+  return incoming;
 }
 
 export function matchesFilterView(term: TermEntry, filter: FilterView): boolean {
@@ -307,14 +451,45 @@ export function validateGlossaryData(raw: unknown): GlossaryData {
             )
           )
         : [];
+      const selfId =
+        typeof t.id === 'string' && t.id.trim() ? t.id.trim() : `term-${index}-${Date.now()}`;
+      const relations: TermRelation[] = Array.isArray(t.relations)
+        ? t.relations
+            .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+            .map((r, rIdx) => {
+              const targetLabel =
+                typeof r.targetLabel === 'string' ? r.targetLabel.trim() : '';
+              const relation =
+                typeof r.relation === 'string' && r.relation.trim()
+                  ? r.relation.trim()
+                  : '相关';
+              const targetTermId =
+                typeof r.targetTermId === 'string' &&
+                r.targetTermId.trim() &&
+                r.targetTermId.trim() !== selfId
+                  ? r.targetTermId.trim()
+                  : undefined;
+              return {
+                id:
+                  typeof r.id === 'string' && r.id.trim()
+                    ? r.id.trim()
+                    : `rel-${index}-${rIdx}`,
+                targetLabel,
+                relation,
+                ...(targetTermId ? { targetTermId } : {}),
+              };
+            })
+            .filter((r) => r.targetLabel.length > 0)
+        : [];
       return {
-        id: typeof t.id === 'string' && t.id.trim() ? t.id.trim() : `term-${index}-${Date.now()}`,
+        id: selfId,
         term: typeof t.term === 'string' ? t.term.trim() : '',
         zhTranslation: typeof t.zhTranslation === 'string' ? t.zhTranslation.trim() : '',
         plainExplanation: typeof t.plainExplanation === 'string' ? t.plainExplanation.trim() : '',
         domainId,
         tags,
         note: typeof t.note === 'string' ? t.note.trim() : '',
+        ...(relations.length > 0 ? { relations } : {}),
         pinned: Boolean(t.pinned),
         favorite: Boolean(t.favorite),
         collapsed: Boolean(t.collapsed),
@@ -528,7 +703,7 @@ export function syncMergeGlossaryData(
 export function exportGlossaryToMarkdown(data: GlossaryData): string {
   const activeTerms = data.terms.filter((t) => !t.archived);
   const lines: string[] = [
-    '# LexiNote · 专业名词大白话词典',
+    '# LexiNote · 个人专业词典',
     '',
     `> 导出时间：${new Date().toLocaleString('zh-CN')} · 共收录 ${activeTerms.length} 条有效词条`,
     '',
@@ -553,13 +728,12 @@ export function exportGlossaryToMarkdown(data: GlossaryData): string {
       if (item.pinned) badges.push('置顶');
       if (item.favorite) badges.push('收藏');
       const badgeText = badges.length > 0 ? ` · [${badges.join(' / ')}]` : '';
-      const heading = item.zhTranslation
-        ? `### ${item.zhTranslation}（${item.term}）${badgeText}`
-        : `### ${item.term}${badgeText}`;
+      const titleText = formatTermHeading(item);
+      const heading = `### ${titleText}${badgeText}`;
 
       lines.push(heading);
       lines.push('');
-      lines.push(item.plainExplanation || '（暂无大白话解释）');
+      lines.push(item.plainExplanation || '（暂无解释）');
       lines.push('');
       if (item.tags.length > 0) {
         lines.push(`- **标签**：${item.tags.map((t) => `\`#${t}\``).join(' ')}`);
@@ -567,7 +741,13 @@ export function exportGlossaryToMarkdown(data: GlossaryData): string {
       if (item.note) {
         lines.push(`- **补充备注**：${item.note}`);
       }
-      if (item.tags.length > 0 || item.note) {
+      if (item.relations && item.relations.length > 0) {
+        const relText = item.relations
+          .map((r) => `${r.relation} → ${r.targetLabel}`)
+          .join('；');
+        lines.push(`- **关系图谱**：${relText}`);
+      }
+      if (item.tags.length > 0 || item.note || (item.relations && item.relations.length > 0)) {
         lines.push('');
       }
     }
@@ -617,7 +797,7 @@ export function parseAIResponse(rawText: string): AIGenerateResult {
         : '';
 
   if (!zhTranslation && !plainExplanation) {
-    throw new Error('模型返回结果缺少中文译名与大白话解释，请检查模型配置或重试。');
+    throw new Error('模型返回结果缺少中文译名与解释，请检查模型配置或重试。');
   }
 
   return {
